@@ -1,9 +1,11 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, RecvTimeoutError, Sender},
-    Arc,
+    Arc, Mutex,
 };
 use std::time::{Duration, Instant};
 use tauri::{
@@ -12,13 +14,48 @@ use tauri::{
     AppHandle, Emitter, Manager, State, WindowEvent,
 };
 
-const DEFAULT_INTERVAL_SECS: u64 = 300; // 5 minutes
-const DEFAULT_SITE_URL: &str = "http://localhost:5173";
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub site_url: String,
+    pub lessons: Vec<u32>,
+    pub interval_secs: u64,
+    pub quiz_mode: String,
+    pub auto_speak: bool,
+    pub sound_effects: bool,
+    pub theme: String,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            site_url: "http://localhost:5173".to_string(),
+            lessons: vec![1, 2, 3, 4, 5, 6, 7],
+            interval_secs: 300, // 5 minutes
+            quiz_mode: "ja_to_vi".to_string(),
+            auto_speak: true,
+            sound_effects: true,
+            theme: "zen-light".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ConfigResponse {
+    pub config: AppConfig,
+    pub config_path: String,
+}
+
+#[derive(Serialize)]
+pub struct SchedulerStatus {
+    pub interval_secs: u64,
+    pub paused: bool,
+}
 
 enum SchedulerCmd {
     /// Start counting down `delay` seconds from now (only called after card is finished/hidden).
     Schedule(Duration),
-    /// User opened the window manually — stop counting down while window is visible.
+    /// User opened the card manually — stop counting down while card is visible.
     ShowingCard,
     /// Toggle or set pause state.
     SetPaused(bool),
@@ -36,23 +73,87 @@ pub struct SchedulerState {
     tx: Sender<SchedulerCmd>,
     interval_secs: Arc<AtomicU64>,
     paused: Arc<AtomicBool>,
+    config: Arc<Mutex<AppConfig>>,
+    config_path: PathBuf,
 }
 
-#[derive(Serialize)]
-pub struct SchedulerStatus {
-    interval_secs: u64,
-    paused: bool,
+fn normalize_base_url(raw: &str) -> String {
+    raw.trim().trim_end_matches('/').to_string()
 }
 
-fn show_popup_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
-        let _ = window.emit("popup-triggered", ());
-        let _ = window.unminimize();
-        let _ = window.center();
-        let _ = window.show();
-        let _ = window.set_always_on_top(true);
-        let _ = window.set_focus();
+fn build_mode_url(base_url: &str, mode: &str) -> String {
+    let base = normalize_base_url(base_url);
+    let safe_base = if base.is_empty() {
+        "http://localhost:5173".to_string()
+    } else {
+        base
+    };
+    format!("{}/?mode={}", safe_base, mode)
+}
+
+fn write_config_toml(path: &Path, config: &AppConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {}", e))?;
     }
+    let serialized =
+        toml::to_string_pretty(config).map_err(|e| format!("Failed to serialize TOML: {}", e))?;
+    fs::write(path, serialized).map_err(|e| format!("Failed to write config.toml: {}", e))
+}
+
+fn load_or_create_config(path: &Path) -> AppConfig {
+    if let Ok(raw) = fs::read_to_string(path) {
+        if let Ok(mut parsed) = toml::from_str::<AppConfig>(&raw) {
+            if parsed.lessons.is_empty() {
+                parsed.lessons = vec![1];
+            }
+            if parsed.interval_secs < 5 {
+                parsed.interval_secs = 5;
+            }
+            if normalize_base_url(&parsed.site_url).is_empty() {
+                parsed.site_url = AppConfig::default().site_url;
+            } else {
+                parsed.site_url = normalize_base_url(&parsed.site_url);
+            }
+            return parsed;
+        }
+    }
+    let default_cfg = AppConfig::default();
+    let _ = write_config_toml(path, &default_cfg);
+    default_cfg
+}
+
+fn show_mode_window(app: &AppHandle, mode: &str, emit_popup_if_already_on_popup: bool) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+
+    let site_url = {
+        let state = app.state::<SchedulerState>();
+        let guard = state.config.lock().unwrap();
+        guard.site_url.clone()
+    };
+
+    let already_on_popup = window
+        .url()
+        .map(|u| u.query().unwrap_or("").contains("mode=popup"))
+        .unwrap_or(false);
+
+    if mode == "popup" && already_on_popup {
+        if emit_popup_if_already_on_popup {
+            let _ = window.emit("popup-triggered", ());
+        }
+    } else {
+        let target = build_mode_url(&site_url, mode);
+        if let Ok(parsed) = tauri::Url::parse(&target) {
+            let _ = window.navigate(parsed);
+        }
+    }
+
+    let _ = window.unminimize();
+    let _ = window.center();
+    let _ = window.show();
+    let _ = window.set_always_on_top(true);
+    let _ = window.set_focus();
 }
 
 fn hide_popup_window(app: &AppHandle) {
@@ -61,7 +162,6 @@ fn hide_popup_window(app: &AppHandle) {
     }
 }
 
-/// Checks if a local HTTP URL (e.g., http://localhost:5173) is accepting TCP connections.
 #[tauri::command]
 fn check_url_reachable(url: String) -> bool {
     let trimmed = url.trim();
@@ -73,7 +173,13 @@ fn check_url_reachable(url: String) -> bool {
         (80u16, trimmed)
     };
 
-    let authority = rest.split('/').next().unwrap_or("").split('?').next().unwrap_or("");
+    let authority = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split('?')
+        .next()
+        .unwrap_or("");
     if authority.is_empty() {
         return false;
     }
@@ -96,8 +202,77 @@ fn check_url_reachable(url: String) -> bool {
     false
 }
 
-/// Called by the web app when the user finishes (or snoozes) the current card.
-/// Hides the window and starts the 5-minute (or configured) countdown from right now.
+#[tauri::command]
+fn get_config(state: State<SchedulerState>) -> ConfigResponse {
+    let cfg = state.config.lock().unwrap().clone();
+    ConfigResponse {
+        config: cfg,
+        config_path: state.config_path.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn save_config(
+    mut config: AppConfig,
+    app: AppHandle,
+    state: State<SchedulerState>,
+) -> Result<ConfigResponse, String> {
+    if config.lessons.is_empty() {
+        return Err("Select at least one lesson.".to_string());
+    }
+    config.lessons.sort_unstable();
+    config.lessons.dedup();
+
+    if config.interval_secs < 5 {
+        config.interval_secs = 5;
+    }
+    config.site_url = normalize_base_url(&config.site_url);
+    if config.site_url.is_empty() {
+        return Err("Website URL cannot be empty.".to_string());
+    }
+    if config.quiz_mode.trim().is_empty() {
+        config.quiz_mode = "ja_to_vi".to_string();
+    }
+    if config.theme != "zen-dark" {
+        config.theme = "zen-light".to_string();
+    }
+
+    write_config_toml(&state.config_path, &config)?;
+
+    {
+        let mut guard = state.config.lock().unwrap();
+        *guard = config.clone();
+    }
+
+    state
+        .interval_secs
+        .store(config.interval_secs, Ordering::Relaxed);
+    let _ = state
+        .tx
+        .send(SchedulerCmd::UpdateInterval(Duration::from_secs(
+            config.interval_secs,
+        )));
+
+    let resp = ConfigResponse {
+        config,
+        config_path: state.config_path.to_string_lossy().to_string(),
+    };
+    let _ = app.emit("config-updated", &resp);
+    Ok(resp)
+}
+
+#[tauri::command]
+fn open_config_page(app: AppHandle, state: State<SchedulerState>) {
+    let _ = state.tx.send(SchedulerCmd::ShowingCard);
+    show_mode_window(&app, "config", false);
+}
+
+#[tauri::command]
+fn open_popup_page(app: AppHandle, state: State<SchedulerState>) {
+    let _ = state.tx.send(SchedulerCmd::ShowingCard);
+    show_mode_window(&app, "popup", true);
+}
+
 #[tauri::command]
 fn finish_card_and_schedule(
     delay_secs: Option<u64>,
@@ -106,20 +281,11 @@ fn finish_card_and_schedule(
 ) {
     let secs = delay_secs
         .unwrap_or_else(|| state.interval_secs.load(Ordering::Relaxed))
-        .max(1);
+        .max(5);
     hide_popup_window(&app);
-    let _ = state.tx.send(SchedulerCmd::Schedule(Duration::from_secs(secs)));
-}
-
-/// Updates the default recurrence interval (in seconds).
-#[tauri::command]
-fn set_interval_secs(secs: u64, app: AppHandle, state: State<SchedulerState>) {
-    let clamped = secs.max(5);
-    state.interval_secs.store(clamped, Ordering::Relaxed);
     let _ = state
         .tx
-        .send(SchedulerCmd::UpdateInterval(Duration::from_secs(clamped)));
-    let _ = app.emit("interval-changed", clamped);
+        .send(SchedulerCmd::Schedule(Duration::from_secs(secs)));
 }
 
 #[tauri::command]
@@ -141,7 +307,6 @@ fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
     let (tx, rx) = mpsc::channel::<SchedulerCmd>();
 
     std::thread::spawn(move || {
-        // App launches with the window visible, so timer starts idle until user finishes a card.
         let mut phase = Phase::ShowingCard;
 
         loop {
@@ -154,7 +319,7 @@ fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
                     let now = Instant::now();
                     if now >= *deadline {
                         phase = Phase::ShowingCard;
-                        show_popup_window(&app);
+                        show_mode_window(&app, "popup", true);
                         continue;
                     }
                     let wait = deadline.saturating_duration_since(now);
@@ -162,7 +327,7 @@ fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
                         Ok(c) => Some(c),
                         Err(RecvTimeoutError::Timeout) => {
                             phase = Phase::ShowingCard;
-                            show_popup_window(&app);
+                            show_mode_window(&app, "popup", true);
                             continue;
                         }
                         Err(RecvTimeoutError::Disconnected) => break,
@@ -230,130 +395,79 @@ pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
             let handle = app.handle().clone();
+            let config_dir = app
+                .path()
+                .app_config_dir()
+                .unwrap_or_else(|_| PathBuf::from("."));
+            let config_path = config_dir.join("config.toml");
+            let loaded_config = load_or_create_config(&config_path);
+
             let tx = spawn_scheduler(handle.clone());
-            let interval_secs = Arc::new(AtomicU64::new(DEFAULT_INTERVAL_SECS));
+            let interval_secs = Arc::new(AtomicU64::new(loaded_config.interval_secs));
             let paused = Arc::new(AtomicBool::new(false));
+            let config = Arc::new(Mutex::new(loaded_config));
 
             app.manage(SchedulerState {
                 tx: tx.clone(),
-                interval_secs: interval_secs.clone(),
+                interval_secs,
                 paused: paused.clone(),
+                config,
+                config_path,
             });
 
-            // System Tray / Menu Bar setup
-            let show_now = MenuItem::with_id(app, "show_now", "Show Card Now", true, None::<&str>)?;
-            let reload_site = MenuItem::with_id(
+            let show_now =
+                MenuItem::with_id(app, "show_now", "Show Flashcard Now", true, None::<&str>)?;
+            let open_config = MenuItem::with_id(
                 app,
-                "reload_site",
-                "Reload Website (localhost:5173)",
+                "open_config",
+                "Configure Flashcard...",
                 true,
                 None::<&str>,
             )?;
             let toggle_pause =
                 MenuItem::with_id(app, "toggle_pause", "Pause Schedule", true, None::<&str>)?;
-            let sep1 = PredefinedMenuItem::separator(app)?;
-            let int_300 = MenuItem::with_id(
-                app,
-                "interval_300",
-                "Interval: 5 min (Default)",
-                true,
-                None::<&str>,
-            )?;
-            let int_600 =
-                MenuItem::with_id(app, "interval_600", "Interval: 10 min", true, None::<&str>)?;
-            let int_900 =
-                MenuItem::with_id(app, "interval_900", "Interval: 15 min", true, None::<&str>)?;
-            let int_1800 =
-                MenuItem::with_id(app, "interval_1800", "Interval: 30 min", true, None::<&str>)?;
-            let int_10 = MenuItem::with_id(
-                app,
-                "interval_10",
-                "Interval: 10 sec (Test)",
-                true,
-                None::<&str>,
-            )?;
-            let sep2 = PredefinedMenuItem::separator(app)?;
+            let sep = PredefinedMenuItem::separator(app)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
 
             let tray_menu = Menu::with_items(
                 app,
-                &[
-                    &show_now,
-                    &reload_site,
-                    &toggle_pause,
-                    &sep1,
-                    &int_300,
-                    &int_600,
-                    &int_900,
-                    &int_1800,
-                    &int_10,
-                    &sep2,
-                    &quit,
-                ],
+                &[&show_now, &open_config, &toggle_pause, &sep, &quit],
             )?;
 
             let pause_item = toggle_pause.clone();
             let tx_menu = tx.clone();
-            let interval_menu = interval_secs.clone();
             let paused_menu = paused.clone();
             let tx_click = tx.clone();
 
             let _tray = TrayIconBuilder::with_id("main-tray")
                 .icon(tauri::include_image!("icons/32x32.png"))
-                .tooltip("XKLD Vocab Dojo — 5m reminder")
+                .tooltip("XKLD Vocab Dojo")
                 .menu(&tray_menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(move |app, event| {
-                    let id = event.id.as_ref();
-                    match id {
-                        "show_now" => {
-                            let _ = tx_menu.send(SchedulerCmd::ShowingCard);
-                            show_popup_window(app);
-                        }
-                        "reload_site" => {
-                            let _ = tx_menu.send(SchedulerCmd::ShowingCard);
-                            if let Some(window) = app.get_webview_window("main") {
-                                if let Ok(url) = tauri::Url::parse(DEFAULT_SITE_URL) {
-                                    let _ = window.navigate(url);
-                                }
-                                let _ = window.unminimize();
-                                let _ = window.center();
-                                let _ = window.show();
-                                let _ = window.set_always_on_top(true);
-                                let _ = window.set_focus();
-                            }
-                        }
-                        "toggle_pause" => {
-                            let next = !paused_menu.load(Ordering::Relaxed);
-                            paused_menu.store(next, Ordering::Relaxed);
-                            let _ = tx_menu.send(SchedulerCmd::SetPaused(next));
-                            let _ = pause_item.set_text(if next {
-                                "Resume Schedule"
-                            } else {
-                                "Pause Schedule"
-                            });
-                            let _ = app.emit("pause-changed", next);
-                        }
-                        "interval_300" | "interval_600" | "interval_900" | "interval_1800"
-                        | "interval_10" => {
-                            let secs: u64 = match id {
-                                "interval_300" => 300,
-                                "interval_600" => 600,
-                                "interval_900" => 900,
-                                "interval_1800" => 1800,
-                                "interval_10" => 10,
-                                _ => 300,
-                            };
-                            interval_menu.store(secs, Ordering::Relaxed);
-                            let _ =
-                                tx_menu.send(SchedulerCmd::UpdateInterval(Duration::from_secs(secs)));
-                            let _ = app.emit("interval-changed", secs);
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show_now" => {
+                        let _ = tx_menu.send(SchedulerCmd::ShowingCard);
+                        show_mode_window(app, "popup", true);
                     }
+                    "open_config" => {
+                        let _ = tx_menu.send(SchedulerCmd::ShowingCard);
+                        show_mode_window(app, "config", false);
+                    }
+                    "toggle_pause" => {
+                        let next = !paused_menu.load(Ordering::Relaxed);
+                        paused_menu.store(next, Ordering::Relaxed);
+                        let _ = tx_menu.send(SchedulerCmd::SetPaused(next));
+                        let _ = pause_item.set_text(if next {
+                            "Resume Schedule"
+                        } else {
+                            "Pause Schedule"
+                        });
+                        let _ = app.emit("pause-changed", next);
+                    }
+                    "quit" => {
+                        app.exit(0);
+                    }
+                    _ => {}
                 })
                 .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
@@ -363,7 +477,7 @@ pub fn run() {
                     } = event
                     {
                         let _ = tx_click.send(SchedulerCmd::ShowingCard);
-                        show_popup_window(tray.app_handle());
+                        show_mode_window(tray.app_handle(), "popup", true);
                     }
                 })
                 .build(app)?;
@@ -372,18 +486,22 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                // Hide to system tray and start countdown instead of closing the app
                 api.prevent_close();
                 let _ = window.hide();
                 let state = window.app_handle().state::<SchedulerState>();
                 let secs = state.interval_secs.load(Ordering::Relaxed);
-                let _ = state.tx.send(SchedulerCmd::Schedule(Duration::from_secs(secs)));
+                let _ = state
+                    .tx
+                    .send(SchedulerCmd::Schedule(Duration::from_secs(secs)));
             }
         })
         .invoke_handler(tauri::generate_handler![
             check_url_reachable,
+            get_config,
+            save_config,
+            open_config_page,
+            open_popup_page,
             finish_card_and_schedule,
-            set_interval_secs,
             get_scheduler_status,
             set_paused
         ])
