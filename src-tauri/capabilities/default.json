@@ -1,8 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default capabilities for the main popup window",
+  "description": "Default capabilities for the main popup window and localhost website",
   "windows": ["main"],
+  "remote": {
+    "urls": ["http://localhost:*/*", "http://127.0.0.1:*/*"]
+  },
   "permissions": [
     "core:default",
     "core:event:default",

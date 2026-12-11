@@ -1,40 +1,40 @@
-# XKLD Vocab Dojo (Standalone Desktop App)
+# XKLD Vocab Dojo (Standalone Desktop Wrapper)
 
-Cross-platform (**Windows & macOS**) background trainer built with **Rust + Tauri v2 + React/TypeScript** using the Dong Du Japanese vocabulary dataset (Lessons 1–7).
+A lightweight **pure-Rust + Tauri v2** desktop scheduler & system tray wrapper (Windows & macOS) for **`xkld-website`** (`http://localhost:5173`).
 
-## How the 5-Minute Scheduler Works
+Instead of duplicating UI or vocabulary JSON files, this app opens your existing `xkld-website` right after launch and manages the 5-minute popup schedule from the System Tray / Menu Bar.
 
-1. When you launch the app, an always-on-top mini Dojo popup opens immediately with your first word.
-2. While the card is open, the countdown is **paused** — take your time reading, listening, or peeking at the details.
-3. Once you **finish the card** (answer correctly, click **Done**, click **Hide**, or close the window with `X`):
-   - The window hides cleanly into the System Tray (Windows) / Menu Bar (macOS).
-   - Rust starts a **5-minute (300s) countdown from that moment**.
-4. When 5 minutes elapse, the window pops back up in the center of your screen with the next word.
+## How It Works
 
-## Features
+1. Start `xkld-website` locally:
+   ```powershell
+   cd ..\xkld-website
+   npm run dev
+   ```
+   *(Vite serves on `http://localhost:5173`.)*
 
-- **System Tray / Menu Bar controls**: `Show Card Now`, `Pause / Resume Schedule`, interval presets (`5m`, `10m`, `15m`, `30m`, `10s Test`), and `Quit`.
-- **Minimalist Dojo Card**: Equal-sized Hiragana & Kanji (`2.2rem`, Hiragana bold primary), no Romaji distraction on the front, click card to reveal full details (Vietnamese, English, Hán-Việt, Notes).
-- **3x Auto-Pronunciation**: Speaks each new Japanese word 3 times (`ja-JP`, toggleable).
-- **Spaced Re-queue**: Missed words are automatically re-inserted a few cards later.
-- **Keyboard Shortcuts**: `1–4` select answer, `Space` toggle word details, `R` replay 3x audio, `Esc` hide & start countdown.
+2. Start this Rust desktop wrapper:
+   ```powershell
+   cd src-tauri
+   cargo run
+   ```
+   *(Or build a release binary with `cargo build --release`.)*
+
+3. **5-Minute Post-Completion Loop**:
+   - On launch, the app connects to `http://localhost:5173` (or waits on a clean launcher screen until `localhost:5173` is up) and shows your `xkld-website` Dojo window on top.
+   - When you answer a card correctly in Practice Dojo (or click **Done (Hide 5m)** or close the window with `X`), the window hides to the system tray and starts a **5-minute countdown**.
+   - When the 5 minutes end, the window pops back up with the next word.
+
+## System Tray / Menu Bar Controls
+
+- **Show Card Now**: Opens and focuses the window immediately.
+- **Reload Website (`localhost:5173`)**: Navigates back to `http://localhost:5173`.
+- **Pause / Resume Schedule**: Pauses or resumes the countdown.
+- **Interval Presets**: `5 min (Default)`, `10 min`, `15 min`, `30 min`, `10 sec (Test)`.
+- **Quit**: Exits the background app cleanly.
 
 ## Prerequisites
 
-- **Node.js** `>= 20`
 - **Rust** (`rustup` stable toolchain + `cargo`)
 - **Windows**: Microsoft Edge WebView2 Runtime (built into Windows 10/11) and Visual Studio C++ Build Tools
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`)
-
-## Development & Build
-
-```bash
-# Install frontend packages
-npm install
-
-# Run desktop app in development mode
-npm run tauri dev
-
-# Build production installer (.msi / .exe on Windows, .dmg / .app on macOS)
-npm run tauri build
-```

@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, RecvTimeoutError, Sender},
@@ -12,11 +13,12 @@ use tauri::{
 };
 
 const DEFAULT_INTERVAL_SECS: u64 = 300; // 5 minutes
+const DEFAULT_SITE_URL: &str = "http://localhost:5173";
 
 enum SchedulerCmd {
     /// Start counting down `delay` seconds from now (only called after card is finished/hidden).
     Schedule(Duration),
-    /// User opened the card manually — stop counting down while card is visible.
+    /// User opened the window manually — stop counting down while window is visible.
     ShowingCard,
     /// Toggle or set pause state.
     SetPaused(bool),
@@ -59,7 +61,42 @@ fn hide_popup_window(app: &AppHandle) {
     }
 }
 
-/// Called by the React frontend when the user finishes (or snoozes) the current card.
+/// Checks if a local HTTP URL (e.g., http://localhost:5173) is accepting TCP connections.
+#[tauri::command]
+fn check_url_reachable(url: String) -> bool {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(s) = trimmed.strip_prefix("https://") {
+        (443u16, s)
+    } else if let Some(s) = trimmed.strip_prefix("http://") {
+        (80u16, s)
+    } else {
+        (80u16, trimmed)
+    };
+
+    let authority = rest.split('/').next().unwrap_or("").split('?').next().unwrap_or("");
+    if authority.is_empty() {
+        return false;
+    }
+
+    let addr_str = if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{}:{}", authority, default_port)
+    };
+
+    let Ok(addrs) = addr_str.to_socket_addrs() else {
+        return false;
+    };
+
+    for addr in addrs {
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Called by the web app when the user finishes (or snoozes) the current card.
 /// Hides the window and starts the 5-minute (or configured) countdown from right now.
 #[tauri::command]
 fn finish_card_and_schedule(
@@ -104,7 +141,7 @@ fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
     let (tx, rx) = mpsc::channel::<SchedulerCmd>();
 
     std::thread::spawn(move || {
-        // App launches with the first card visible, so timer starts idle until user finishes it.
+        // App launches with the window visible, so timer starts idle until user finishes a card.
         let mut phase = Phase::ShowingCard;
 
         loop {
@@ -135,20 +172,18 @@ fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
 
             if let Some(cmd) = cmd {
                 match cmd {
-                    SchedulerCmd::Schedule(duration) => {
-                        match phase {
-                            Phase::Paused { .. } => {
-                                phase = Phase::Paused {
-                                    remaining: Some(duration),
-                                };
-                            }
-                            _ => {
-                                phase = Phase::CountingDown {
-                                    deadline: Instant::now() + duration,
-                                };
-                            }
+                    SchedulerCmd::Schedule(duration) => match phase {
+                        Phase::Paused { .. } => {
+                            phase = Phase::Paused {
+                                remaining: Some(duration),
+                            };
                         }
-                    }
+                        _ => {
+                            phase = Phase::CountingDown {
+                                deadline: Instant::now() + duration,
+                            };
+                        }
+                    },
                     SchedulerCmd::ShowingCard => {
                         phase = Phase::ShowingCard;
                     }
@@ -207,6 +242,13 @@ pub fn run() {
 
             // System Tray / Menu Bar setup
             let show_now = MenuItem::with_id(app, "show_now", "Show Card Now", true, None::<&str>)?;
+            let reload_site = MenuItem::with_id(
+                app,
+                "reload_site",
+                "Reload Website (localhost:5173)",
+                true,
+                None::<&str>,
+            )?;
             let toggle_pause =
                 MenuItem::with_id(app, "toggle_pause", "Pause Schedule", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
@@ -237,6 +279,7 @@ pub fn run() {
                 app,
                 &[
                     &show_now,
+                    &reload_site,
                     &toggle_pause,
                     &sep1,
                     &int_300,
@@ -266,6 +309,19 @@ pub fn run() {
                         "show_now" => {
                             let _ = tx_menu.send(SchedulerCmd::ShowingCard);
                             show_popup_window(app);
+                        }
+                        "reload_site" => {
+                            let _ = tx_menu.send(SchedulerCmd::ShowingCard);
+                            if let Some(window) = app.get_webview_window("main") {
+                                if let Ok(url) = tauri::Url::parse(DEFAULT_SITE_URL) {
+                                    let _ = window.navigate(url);
+                                }
+                                let _ = window.unminimize();
+                                let _ = window.center();
+                                let _ = window.show();
+                                let _ = window.set_always_on_top(true);
+                                let _ = window.set_focus();
+                            }
                         }
                         "toggle_pause" => {
                             let next = !paused_menu.load(Ordering::Relaxed);
@@ -325,6 +381,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            check_url_reachable,
             finish_card_and_schedule,
             set_interval_secs,
             get_scheduler_status,

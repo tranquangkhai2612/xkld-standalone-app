@@ -1,1 +1,1 @@
-{"default":{"identifier":"default","description":"Default capabilities for the main popup window","local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:window:default"]}}
+{"default":{"identifier":"default","description":"Default capabilities for the main popup window and localhost website","remote":{"urls":["http://localhost:*/*","http://127.0.0.1:*/*"]},"local":true,"windows":["main"],"permissions":["core:default","core:event:default","core:window:default"]}}
