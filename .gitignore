@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Frontend build
+dist/
+dist-ssr/
+
+# Rust / Tauri build
+src-tauri/target/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
