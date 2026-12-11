@@ -19,7 +19,8 @@
         "resizable": true,
         "center": false,
         "alwaysOnTop": true,
-        "visible": true
+        "visible": true,
+        "additionalBrowserArgs": "--autoplay-policy=no-user-gesture-required"
       }
     ],
     "security": {

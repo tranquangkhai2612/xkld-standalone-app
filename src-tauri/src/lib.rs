@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc::{self, RecvTimeoutError, Sender},
@@ -333,6 +334,58 @@ fn set_paused(paused: bool, app: AppHandle, state: State<SchedulerState>) {
     let _ = app.emit("pause-changed", paused);
 }
 
+#[tauri::command]
+async fn fetch_tts_audio(text: String, lang: String) -> Result<Vec<u8>, String> {
+    let clean_text = text.trim().to_string();
+    if clean_text.is_empty() {
+        return Err("Empty TTS text".to_string());
+    }
+    let clean_lang = if lang.trim().is_empty() {
+        "ja".to_string()
+    } else {
+        lang.trim().to_string()
+    };
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut cmd = Command::new("curl");
+        cmd.args([
+            "-fsSL",
+            "--max-time",
+            "8",
+            "-G",
+            "--data-urlencode",
+            "ie=UTF-8",
+            "--data-urlencode",
+            "client=gtx",
+            "--data-urlencode",
+            &format!("tl={}", clean_lang),
+            "--data-urlencode",
+            &format!("q={}", clean_text),
+            "https://translate.googleapis.com/translate_tts",
+        ]);
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let output = cmd
+            .output()
+            .map_err(|e| format!("Failed to run curl for TTS: {}", e))?;
+
+        if !output.status.success() || output.stdout.is_empty() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("TTS fetch failed: {}", stderr));
+        }
+
+        Ok(output.stdout)
+    })
+    .await
+    .map_err(|e| format!("TTS task error: {}", e))?
+}
+
 fn spawn_scheduler(app: AppHandle) -> Sender<SchedulerCmd> {
     let (tx, rx) = mpsc::channel::<SchedulerCmd>();
 
@@ -531,6 +584,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             check_url_reachable,
+            fetch_tts_audio,
             get_config,
             save_config,
             open_config_page,
