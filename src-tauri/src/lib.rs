@@ -122,6 +122,36 @@ fn load_or_create_config(path: &Path) -> AppConfig {
     default_cfg
 }
 
+fn position_window_bottom_right(window: &tauri::WebviewWindow) {
+    let monitor = window
+        .current_monitor()
+        .ok()
+        .flatten()
+        .or_else(|| window.primary_monitor().ok().flatten());
+
+    let Some(monitor) = monitor else {
+        return;
+    };
+
+    let mon_pos = monitor.position();
+    let mon_size = monitor.size();
+    let Ok(win_size) = window.outer_size() else {
+        return;
+    };
+
+    let scale = monitor.scale_factor();
+    let margin_x = (16.0 * scale).round() as i32;
+    let margin_bottom = (56.0 * scale).round() as i32;
+
+    let x = (mon_pos.x + mon_size.width as i32 - win_size.width as i32 - margin_x).max(mon_pos.x);
+    let y = (mon_pos.y + mon_size.height as i32 - win_size.height as i32 - margin_bottom)
+        .max(mon_pos.y);
+
+    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+        x, y,
+    )));
+}
+
 fn show_mode_window(app: &AppHandle, mode: &str, emit_popup_if_already_on_popup: bool) {
     let Some(window) = app.get_webview_window("main") else {
         return;
@@ -150,7 +180,7 @@ fn show_mode_window(app: &AppHandle, mode: &str, emit_popup_if_already_on_popup:
     }
 
     let _ = window.unminimize();
-    let _ = window.center();
+    position_window_bottom_right(&window);
     let _ = window.show();
     let _ = window.set_always_on_top(true);
     let _ = window.set_focus();
@@ -414,6 +444,10 @@ pub fn run() {
                 config,
                 config_path,
             });
+
+            if let Some(window) = app.get_webview_window("main") {
+                position_window_bottom_right(&window);
+            }
 
             let show_now =
                 MenuItem::with_id(app, "show_now", "Show Flashcard Now", true, None::<&str>)?;
